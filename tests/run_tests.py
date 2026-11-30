@@ -237,10 +237,70 @@ def test_url():
         check(True, "HttpClientがスコープ外を拒否")
 
 
+def test_redirect():
+    print("[http] リダイレクト先もスコープで確認する")
+    from http.server import BaseHTTPRequestHandler
+    hits = {"outside": 0, "auth_seen": None}
+
+    class Outside(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits["outside"] += 1
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"outside")
+
+        def log_message(self, *a):
+            pass
+    out = ThreadingHTTPServer(("127.0.0.1", 0), Outside)
+    threading.Thread(target=out.serve_forever, daemon=True).start()
+
+    class Inside(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/out":      # スコープ外（localhost は 127.0.0.1 と別のホスト名）へ転送
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{out.server_port}/hit")
+                self.end_headers()
+            elif self.path == "/in":     # スコープ内での転送
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+            elif self.path == "/loop":
+                self.send_response(302)
+                self.send_header("Location", "/loop")
+                self.end_headers()
+            else:
+                hits["auth_seen"] = self.headers.get("apikey")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"inside")
+
+        def log_message(self, *a):
+            pass
+    ins = ThreadingHTTPServer(("127.0.0.1", 0), Inside)
+    threading.Thread(target=ins.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{ins.server_port}"
+
+    h = HttpClient(allowed_hosts={"127.0.0.1"})
+    r = h.request("GET", base + "/out", {"apikey": "k"})
+    check(r.status == 302 and hits["outside"] == 0, "スコープ外への転送は追わない")
+    r = h.request("GET", base + "/in", {"apikey": "k"})
+    check(r.status == 200 and r.body == b"inside" and hits["auth_seen"] == "k", "スコープ内の転送は追う")
+    before = h.count
+    r = h.request("GET", base + "/loop")
+    check(r.status == 302 and h.count - before == 6, "転送の繰り返しは5回で止め、回数も数える")
+    h2 = HttpClient()  # スコープ指定なし（lab）でも、別ホストへはキーを持ち越さない
+    hits["outside"] = 0
+    r = h2.request("GET", base + "/out", {"apikey": "k"})
+    check(r.status == 200 and hits["outside"] == 1, "スコープ指定なしなら転送を追う")
+    out.shutdown()
+    ins.shutdown()
+
+
 if __name__ == "__main__":
     test_static()
     test_db_analysis()
     test_lab()
     test_url()
+    test_redirect()
     print(f"\n{'全テスト成功' if not FAILS else str(len(FAILS)) + ' 件失敗'}")
     sys.exit(1 if FAILS else 0)

@@ -149,10 +149,26 @@ class Response:
         return self.body.decode("utf-8", errors="replace")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """リダイレクトを自動で追わない（転送先のホストを1回ごとに確認するため）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+MAX_REDIRECTS = 5
+# 別のホストへ転送されるときに持ち越さないヘッダー（キーやトークンを渡さない）
+CREDENTIAL_HEADERS = ("authorization", "apikey", "cookie")
+
+
 class HttpClient:
     """作業ログとレート制限つきのHTTPクライアント。
 
     - allowed_hosts が指定されていれば、それ以外のホストへのリクエストを拒否する
+    - リダイレクトは自動では追わず、転送先も毎回 allowed_hosts で確認する。
+      スコープ外への転送は追わずに、その 3xx の応答をそのまま返す
     - 各リクエストの「いつ・何を・結果」を JSONL で記録する（本文は記録しない）
     - リクエスト間隔の下限と総数の上限で、相手のサーバーに負荷をかけない
     """
@@ -194,11 +210,6 @@ class HttpClient:
         if not self.host_allowed(url):
             self._audit(method, url, "blocked", "scope外のため送信しない")
             raise PermissionError(f"スコープ外のホストには送信しません: {urllib.parse.urlsplit(url).hostname}")
-        if self.count >= self.max_requests:
-            raise RuntimeError("リクエスト数の上限に達したため停止しました")
-        wait = self.min_interval - (time.monotonic() - self._last)
-        if wait > 0:
-            time.sleep(wait)
         headers = dict(headers or {})
         data = None
         if isinstance(body, (dict, list)):
@@ -207,11 +218,40 @@ class HttpClient:
         elif isinstance(body, bytes):
             data = body
         headers.setdefault("User-Agent", "neloqir-check/0.1 (owner-authorized test)")
+        resp = self._send(method, url, headers, data)
+        for _ in range(MAX_REDIRECTS):
+            loc = resp.headers.get("location")
+            if resp.status not in REDIRECT_CODES or not loc:
+                break
+            nxt = urllib.parse.urljoin(url, loc)
+            parts = urllib.parse.urlsplit(nxt)
+            if parts.scheme not in ("http", "https"):
+                break
+            if not self.host_allowed(nxt):
+                self._audit(method, nxt, "blocked", "転送先がscope外のため追わない")
+                break
+            if (parts.hostname or "").lower() != (urllib.parse.urlsplit(url).hostname or "").lower():
+                headers = {k: v for k, v in headers.items() if k.lower() not in CREDENTIAL_HEADERS}
+            # 303 と、GET/HEAD 以外への 301/302 は、ブラウザと同じく本文なしの GET にする
+            if resp.status == 303 or (resp.status in (301, 302) and method not in ("GET", "HEAD")):
+                method, data = "GET", None
+                headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+            url = nxt
+            resp = self._send(method, url, headers, data)
+        return resp
+
+    def _send(self, method: str, url: str, headers: dict, data: bytes | None) -> Response:
+        """1回だけ送る（リダイレクトは追わない）。上限と間隔は転送のたびにも数える。"""
+        if self.count >= self.max_requests:
+            raise RuntimeError("リクエスト数の上限に達したため停止しました")
+        wait = self.min_interval - (time.monotonic() - self._last)
+        if wait > 0:
+            time.sleep(wait)
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         self.count += 1
         self._last = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with _OPENER.open(req, timeout=self.timeout) as r:
                 resp = Response(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(5_000_000))
         except urllib.error.HTTPError as e:
             resp = Response(e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read(1_000_000) if e.fp else b"")
