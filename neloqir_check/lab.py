@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from .common import HttpClient, Report
 from .static_scan import analyze_policy, scan_code
@@ -31,6 +32,10 @@ TEXT_HINT_COLS = ("title", "name", "content", "body", "text", "message", "descri
 PRIV_COLS = {"role": "admin", "is_admin": True, "admin": True, "plan": "pro", "tier": "pro",
              "credits": 999999, "balance": 999999, "points": 999999, "is_premium": True,
              "is_verified": True, "verified": True, "approved": True, "is_staff": True}
+# CHECK 制約に引っかかったときに順に試す整数（30分単位・正の数などに当たりやすい値）
+INT_VARIANTS = (1, 30, 60, 100)
+PATH_HINT_COLS = ("path", "file", "image", "photo", "avatar", "object")
+END_HINT_COLS = ("end", "until", "finish", "expire", "close")
 TINY_PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082")
@@ -209,8 +214,16 @@ def is_user_table(t: str) -> bool:
     return t.lower() in USER_TABLE_HINTS or t.lower().endswith("profiles")
 
 
-def sample(c: Col, marker: str):
+def future_base() -> datetime:
+    """テスト行ごとに重ならない未来の時刻（予約の重複禁止などの制約を避ける）。"""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    return now + timedelta(days=30 + random.randrange(3000), hours=random.randrange(24),
+                           minutes=30 * random.randrange(2))
+
+
+def sample(c: Col, marker: str, variant: int = 0, owner: str = "", base: datetime | None = None):
     f = c.fmt
+    lname = c.name.lower()
     if c.enum:
         return c.enum[0]
     if c.type == "array" or f.endswith("[]"):
@@ -218,25 +231,35 @@ def sample(c: Col, marker: str):
     if f == "uuid":
         return str(uuid.uuid4())
     if f in ("integer", "bigint", "smallint", "numeric", "real", "double precision") or "int" in f:
-        return 1
+        return INT_VARIANTS[min(variant, len(INT_VARIANTS) - 1)]
     if f == "boolean":
         return False
     if "timestamp" in f:
-        return datetime.now(timezone.utc).isoformat()
+        t = base or datetime.now(timezone.utc)
+        # 「終了 > 開始」の制約に合うよう、終了系の列は30分後にする
+        if any(h in lname for h in END_HINT_COLS):
+            t = t + timedelta(minutes=30)
+        return t.isoformat()
     if f == "date":
         return date.today().isoformat()
     if f.startswith("time"):
         return "12:00:00"
     if f in ("json", "jsonb"):
         return {}
+    # 「自分のフォルダ配下のパス」を求める制約に合うよう、パス系の列は <所有者ID>/... にする
+    if owner and any(h in lname for h in PATH_HINT_COLS):
+        return f"{owner}/{marker}.png"
     return marker
 
 
 def build_row(table: str, cols: list[Col], uid: str, parents: dict, marker: str,
-              owner_override: str | None = None):
+              owner_override: str | None = None, variant: int = 0, drop=()):
     row = {}
     owner = owner_override or uid
+    base = future_base()
     for c in cols:
+        if c.name in drop:
+            continue
         # 所有者の列は外部キーより優先する（なりすまし検査で A の uid を確実に入れるため）
         if c.name in OWNER_COLS and c.fmt == "uuid" and (not c.fk_table or is_user_table(c.fk_table)):
             row[c.name] = owner
@@ -250,7 +273,7 @@ def build_row(table: str, cols: list[Col], uid: str, parents: dict, marker: str,
         if c.required and not c.has_default:
             if c.fk_table:
                 return None, f"必須の外部キー {c.name} → {c.fk_table} を用意できない"
-            row[c.name] = sample(c, marker)
+            row[c.name] = sample(c, marker, variant, owner, base)
         elif c.name in TEXT_HINT_COLS and not c.has_default and c.fmt in ("text", "character varying"):
             row[c.name] = marker
     return row, None
@@ -259,6 +282,24 @@ def build_row(table: str, cols: list[Col], uid: str, parents: dict, marker: str,
 def pk_of(cols: list[Col]) -> str | None:
     pks = [c.name for c in cols if c.is_pk]
     return pks[0] if len(pks) == 1 else None
+
+
+def pk_cols(cols: list[Col]) -> list[str]:
+    return [c.name for c in cols if c.is_pk]
+
+
+def pk_query(pks: list[str], row: dict) -> str | None:
+    """主キー（複合を含む）で1行を指す絞り込み。作れなければ None。"""
+    if not pks or any(row.get(k) is None for k in pks):
+        return None
+    return "&".join(f"{k}=eq.{urllib.parse.quote(str(row[k]))}" for k in pks)
+
+
+def err_of(resp) -> tuple[str, str]:
+    j = resp.json()
+    if isinstance(j, dict):
+        return str(j.get("code") or ""), str(j.get("message") or "")
+    return "", ""
 
 
 def owner_cols_of(cols: list[Col]) -> list[str]:
@@ -291,7 +332,11 @@ class Lab:
         self.keep = keep
         self.schema: dict[str, list[Col]] = {}
         self.real_tables: set[str] | None = None
-        self.created_rows: list[tuple[str, str, object]] = []  # (table, pk, value) 後片付け用
+        self.created_rows: list[tuple[str, str]] = []  # (table, 主キーの絞り込み) 後片付け用
+        self.variant: dict[str, int] = {}       # table -> 制約を通った整数の候補番号
+        self.drop: dict[str, set[str]] = {}     # table -> 送ってはいけない列（自動採番専用など）
+        self.shared: set[str] = set()           # 既存の行を借りたテーブル（所有者のいない参照用の表）
+        self.readable: dict[tuple[str, str], list[str]] = {}  # (table, 誰) -> 読める列
         self.created_objects: list[tuple[str, str]] = []
         self.users: list[User] = []
         self.run_id = uuid.uuid4().hex[:8]
@@ -386,59 +431,144 @@ class Lab:
         for t in pending:
             self.r.note(f"{t}: ユーザー{u.label}のテスト行を作れなかったため、このテーブルの検査3は省略")
 
+    def make_row(self, t: str, cols: list[Col], uid: str, parents: dict, marker: str,
+                 owner_override: str | None = None):
+        return build_row(t, cols, uid, parents, marker, owner_override,
+                         self.variant.get(t, 0), self.drop.get(t, ()))
+
     def _seed_one(self, u: User, t: str, cols: list[Col]) -> None:
-        row, err = build_row(t, cols, u.id, u.rows, f"neloqir-lab-{u.label}-{self.run_id}")
-        if err:
-            self.r.note(f"{t}: {err}（ユーザー{u.label}）")
-            return
-        pk = pk_of(cols)
+        marker = f"neloqir-lab-{u.label}-{self.run_id}"
+        pks, pk = pk_cols(cols), pk_of(cols)
         # すでにトリガー等で本人の行がある場合（profiles など）はそれを使う
         if is_user_table(t) and pk:
             existing = rows_of(self.s.rest("GET", t, f"{pk}=eq.{u.id}&select=*", self.s.h_service()))
             if existing:
                 u.rows[t], u.seeded_by[t] = existing[0], "existing"
                 return
-        resp = self.s.rest("POST", t, "select=*", self.s.h_user(u), row, "return=representation")
-        got = rows_of(resp)
-        if 200 <= resp.status < 300 and got:
-            u.rows[t], u.seeded_by[t] = got[0], "self"
-        else:
-            resp = self.s.rest("POST", t, "select=*", self.s.h_service(), row, "return=representation")
-            got = rows_of(resp)
-            if not (200 <= resp.status < 300 and got):
-                self.r.note(f"{t}: テスト行の作成に失敗（HTTP {resp.status}）。検査3は省略")
+        row, code, resp = None, "", None
+        first_variant = self.variant.get(t, 0)
+        for variant in range(first_variant, len(INT_VARIANTS)):
+            self.variant[t] = variant
+            for _ in range(6):
+                row, err = self.make_row(t, cols, u.id, u.rows, marker)
+                if err:
+                    self.r.note(f"{t}: {err}（ユーザー{u.label}）")
+                    return
+                by = "self"
+                resp = self.s.rest("POST", t, "select=*", self.s.h_user(u), row, "return=representation")
+                got = rows_of(resp)
+                if not (200 <= resp.status < 300 and got):
+                    by = "service"
+                    resp = self.s.rest("POST", t, "select=*", self.s.h_service(), row, "return=representation")
+                    got = rows_of(resp)
+                if 200 <= resp.status < 300 and got:
+                    u.rows[t], u.seeded_by[t] = got[0], by
+                    q = pk_query(pks, got[0])
+                    if q:
+                        self.created_rows.append((t, q))
+                    return
+                code, msg = err_of(resp)
+                # 自動採番専用の列（generated always）は送らずにやり直す
+                m = re.search(r'column "([^"]+)"', msg) if code == "428C9" else None
+                if m and m.group(1) not in self.drop.get(t, ()):
+                    self.drop.setdefault(t, set()).add(m.group(1))
+                    continue
+                break
+            if code != "23514":  # CHECK 制約の違反だけ、別の値で試す意味がある
+                break
+        self.variant[t] = first_variant
+        owners = owner_cols_of(cols)
+        if code == "23505" and row:
+            # トリガーなどで同じ行がすでに作られている（ルーム作成者のメンバー行など）
+            keys = [c.name for c in cols if c.name in row and (c.name in owners or c.fk_table)]
+            if keys:
+                filt = "&".join(f"{k}=eq.{urllib.parse.quote(str(row[k]))}" for k in keys)
+                existing = rows_of(self.s.rest("GET", t, filt + "&select=*&limit=1", self.s.h_service()))
+                if existing:
+                    u.rows[t], u.seeded_by[t] = existing[0], "existing"
+                    return
+        if not owners and not is_user_table(t):
+            # 所有者のいない参照用の表（メニューなど）は、初期データの行を借りる
+            existing = rows_of(self.s.rest("GET", t, "select=*&limit=1", self.s.h_service()))
+            if existing:
+                u.rows[t], u.seeded_by[t] = existing[0], "shared"
+                if t not in self.shared:
+                    self.shared.add(t)
+                    self.r.note(f"{t}: テスト行を作れなかったため既存の行を使用（読み取りと削除の検査3は対象外）")
                 return
-            u.rows[t], u.seeded_by[t] = got[0], "service"
-        if pk and pk in u.rows[t]:
-            self.created_rows.append((t, pk, u.rows[t][pk]))
+        status = resp.status if resp is not None else "?"
+        self.r.note(f"{t}: テスト行の作成に失敗（HTTP {status}{' / ' + code if code else ''}）。検査3は省略")
 
-    def row_exists(self, t: str, pk: str, val) -> bool:
-        return bool(rows_of(self.s.rest("GET", t, f"{pk}=eq.{urllib.parse.quote(str(val))}&select={pk}",
-                                        self.s.h_service())))
+    def row_exists(self, t: str, q: str) -> bool:
+        return bool(rows_of(self.s.rest("GET", t, q + "&select=*&limit=1", self.s.h_service())))
+
+    def read_rows(self, t: str, q: str, headers: dict, who: str):
+        """行を読む。全列が拒否されたら、読める列だけで読み直す（列単位の権限への対応）。
+
+        戻り値は (行のリスト, 列を絞った場合はその列名のリスト)。
+        """
+        resp = self.s.rest("GET", t, (q + "&" if q else "") + "select=*", headers)
+        rows = rows_of(resp)
+        if rows or resp.status == 200 or write_outcome(resp) != "blocked":
+            return rows, None
+        key = (t, who)
+        if key not in self.readable:
+            self.readable[key] = [c.name for c in self.schema[t] if self.s.rest(
+                "GET", t, f"select={urllib.parse.quote(c.name)}&limit=1", headers).status == 200]
+        cols = self.readable[key]
+        if not cols:
+            return [], None
+        sel = ",".join(urllib.parse.quote(c) for c in cols)
+        return rows_of(self.s.rest("GET", t, (q + "&" if q else "") + "select=" + sel, headers)), cols
+
+    def write(self, method: str, t: str, q: str, headers: dict, body):
+        """書き込みを試す。戻り値は (結果, 返ってきた行, 新しい行の絞り込み)。
+
+        列単位の権限や SELECT ポリシーの都合で「結果の行を返す」部分だけが拒否される
+        ことがあるので、拒否されたら行を返させずにもう一度試す（結果は "allowed-blind"）。
+        """
+        resp = self.s.rest(method, t, (q + "&" if q else "") + "select=*", headers, body, "return=representation")
+        out = write_outcome(resp)
+        if out != "blocked":
+            return out, rows_of(resp), None
+        resp = self.s.rest(method, t, q, headers, body,
+                           "return=headers-only" if method == "POST" else "return=minimal")
+        out = write_outcome(resp)
+        if out == "allowed":
+            loc = resp.headers.get("location", "")
+            return "allowed-blind", [], (loc.split("?", 1)[1] if "?" in loc else None)
+        return out, [], None
 
     # -------- 検査2・3
+    def _note_created(self, t: str, pks: list[str], out: str, rows: list, newq: str | None) -> None:
+        self._remember_new(t, pks, rows)
+        if out == "allowed-blind":
+            if newq:
+                self.created_rows.append((t, newq))
+            else:
+                self.r.note(f"{t}: 検査で作られた行を特定できず、後片付けできなかった可能性")
+
     def check_access(self, a: User, b: User) -> None:
         for t, cols in self.schema.items():
-            pk = pk_of(cols)
+            pks = pk_cols(cols)
             is_public = t.lower() in self.public_read
             owners = owner_cols_of(cols)
+            shared = t in self.shared
 
             # 未ログインでの一覧取得（Aの行があってもなくても見る）
-            resp = self.s.rest("GET", t, "select=*&limit=20", self.s.h_anon())
-            anon_rows = rows_of(resp)
+            anon_rows, lim = self.read_rows(t, "limit=20", self.s.h_anon(), "anon")
             if anon_rows:
                 self.r.add("anon-read", "info" if is_public else "critical", t,
                            f"未ログインで {len(anon_rows)} 行読める（最大20行まで確認）" + ("（公開テーブルとして指定済み）" if is_public else ""),
-                           "anonキーで GET /rest/v1/" + t,
+                           "anonキーで GET /rest/v1/" + t + (f"（読める列: {', '.join(lim)}）" if lim else ""),
                            "" if is_public else "SELECT ポリシーを auth.uid() で本人に絞る")
 
             # 未ログインでの作成（A名義を装う）
-            row, err = build_row(t, cols, a.id, a.rows, f"neloqir-anon-{self.run_id}")
+            row, err = self.make_row(t, cols, a.id, a.rows, f"neloqir-anon-{self.run_id}")
             if not err:
-                resp = self.s.rest("POST", t, "select=*", self.s.h_anon(), row, "return=representation")
-                out = write_outcome(resp)
-                if out == "allowed":
-                    self._remember_new(t, pk, rows_of(resp))
+                out, rows, newq = self.write("POST", t, "", self.s.h_anon(), row)
+                if out.startswith("allowed"):
+                    self._note_created(t, pks, out, rows, newq)
                     self.r.add("anon-write", "critical", t, "未ログインで行を作成できる", "anonキーで POST",
                                "INSERT ポリシーを to authenticated にし、with check (auth.uid() = user_id) を付ける")
                 elif out.startswith("error"):
@@ -447,27 +577,33 @@ class Lab:
                                "RLSで弾かれていない可能性。手で確認する")
 
             arow = a.rows.get(t)
-            if not arow or not pk or pk not in arow:
+            q = pk_query(pks, arow) if arow else None
+            if not q:
                 continue
-            pkv = arow[pk]
-            q = f"{pk}=eq.{urllib.parse.quote(str(pkv))}"
+            label = "既存の行" if shared else "Aの行"
 
-            if rows_of(self.s.rest("GET", t, q + "&select=*", self.s.h_anon())) and not anon_rows:
-                self.r.add("anon-read", "info" if is_public else "critical", t, "未ログインでAの行を読める",
-                           f"{pk}={pkv}")
-            if rows_of(self.s.rest("GET", t, q + "&select=*", self.s.h_user(b))):
-                self.r.add("b-read-a", "info" if is_public else "high", t,
-                           "ユーザーBがAの行を読める" + ("（公開テーブルとして指定済み）" if is_public else ""),
-                           f"Bのトークンで GET ?{q}",
-                           "" if is_public else "SELECT ポリシーを using (auth.uid() = user_id) にする")
+            if not shared:
+                got, lim = self.read_rows(t, q, self.s.h_anon(), "anon")
+                if got and not anon_rows:
+                    self.r.add("anon-read", "info" if is_public else "critical", t, "未ログインでAの行を読める",
+                               q + (f"（読める列: {', '.join(lim)}）" if lim else ""))
+                got, lim = self.read_rows(t, q, self.s.h_user(b), "user")
+                if got:
+                    self.r.add("b-read-a", "info" if is_public else "high", t,
+                               "ユーザーBがAの行を読める" + ("（公開テーブルとして指定済み）" if is_public else ""),
+                               f"Bのトークンで GET ?{q}" + (f"（読める列: {', '.join(lim)}）" if lim else ""),
+                               "" if is_public else "SELECT ポリシーを using (auth.uid() = user_id) にする")
 
             col, val = tamper_value(cols, arow, b.id)
             if col:
                 for who, headers, check_id, sev in (("未ログインのユーザー", self.s.h_anon(), "anon-write", "critical"),
                                                     ("ユーザーB", self.s.h_user(b), "b-update-a", "high")):
-                    resp = self.s.rest("PATCH", t, q + "&select=*", headers, {col: val}, "return=representation")
-                    if write_outcome(resp) == "allowed" and rows_of(resp):
-                        self.r.add(check_id, sev, t, f"{who}がAの行を書き換えられる（{col}）", f"PATCH ?{q}",
+                    out, rows, _ = self.write("PATCH", t, q, headers, {col: val})
+                    if not out.startswith("allowed"):
+                        continue
+                    now = rows_of(self.s.rest("GET", t, q + "&select=*", self.s.h_service()))
+                    if now and now[0].get(col) == val and arow.get(col) != val:
+                        self.r.add(check_id, sev, t, f"{who}が{label}を書き換えられる（{col}）", f"PATCH ?{q}",
                                    "UPDATE ポリシーの using と with check の両方に auth.uid() = user_id を入れる")
                         # 元に戻す
                         if col in arow:
@@ -475,25 +611,27 @@ class Lab:
 
             for who, headers, check_id, sev in (("未ログインのユーザー", self.s.h_anon(), "anon-write", "critical"),
                                                 ("ユーザーB", self.s.h_user(b), "b-delete-a", "high")):
-                if not self.row_exists(t, pk, pkv):
+                if shared:
+                    break  # 初期データの行は消さない
+                if not self.row_exists(t, q):
                     self.r.note(f"{t}: Aの行が削除済みのため、{who}の削除検査は省略")
                     continue
-                resp = self.s.rest("DELETE", t, q + "&select=*", headers, None, "return=representation")
-                if write_outcome(resp) == "allowed" and rows_of(resp) and not self.row_exists(t, pk, pkv):
+                out, rows, _ = self.write("DELETE", t, q, headers, None)
+                if out.startswith("allowed") and not self.row_exists(t, q):
                     self.r.add(check_id, sev, t, f"{who}がAの行を削除できる", f"DELETE ?{q}",
                                "DELETE ポリシーを using (auth.uid() = user_id) にする")
-                    restored = self.s.rest("POST", t, "", self.s.h_service(), arow)
+                    restored = self.s.rest("POST", t, "", self.s.h_service(),
+                                           {k: v for k, v in arow.items() if k not in self.drop.get(t, ())})
                     if not (200 <= restored.status < 300):
                         self.r.note(f"{t}: 削除されたAの行を戻せなかった")
 
             # なりすまし作成（BがA名義の行を作る）
             if owners:
-                row, err = build_row(t, cols, b.id, b.rows, f"neloqir-imp-{self.run_id}", owner_override=a.id)
+                row, err = self.make_row(t, cols, b.id, b.rows, f"neloqir-imp-{self.run_id}", owner_override=a.id)
                 if not err:
-                    resp = self.s.rest("POST", t, "select=*", self.s.h_user(b), row, "return=representation")
-                    out = write_outcome(resp)
-                    if out == "allowed":
-                        self._remember_new(t, pk, rows_of(resp))
+                    out, rows, newq = self.write("POST", t, "", self.s.h_user(b), row)
+                    if out.startswith("allowed"):
+                        self._note_created(t, pks, out, rows, newq)
                         self.r.add("impersonation-insert", "high", t,
                                    f"ユーザーBがA名義（{', '.join(owners)} = A）の行を作れる", "Bのトークンで POST",
                                    "INSERT ポリシーに with check (auth.uid() = user_id) を付ける")
@@ -503,11 +641,11 @@ class Lab:
 
             # 管理者だけが書けるはずのテーブル
             if t.lower() in self.admin_only:
-                row, err = build_row(t, cols, b.id, b.rows, f"neloqir-admin-{self.run_id}")
+                row, err = self.make_row(t, cols, b.id, b.rows, f"neloqir-admin-{self.run_id}")
                 if not err:
-                    resp = self.s.rest("POST", t, "select=*", self.s.h_user(b), row, "return=representation")
-                    if write_outcome(resp) == "allowed":
-                        self._remember_new(t, pk, rows_of(resp))
+                    out, rows, newq = self.write("POST", t, "", self.s.h_user(b), row)
+                    if out.startswith("allowed"):
+                        self._note_created(t, pks, out, rows, newq)
                         self.r.add("admin-only-insert", "high", t, "一般ユーザーが管理者専用のテーブルに書き込める",
                                    "", "INSERT ポリシーで管理者かどうかを確認する（profiles.role などをサーバー側で判定）")
 
@@ -516,15 +654,17 @@ class Lab:
             names = {c.name for c in cols}
             targets = [c for c in names if c in PRIV_COLS]
             brow = b.rows.get(t)
-            pk = pk_of(cols)
-            if not targets or not brow or not pk or pk not in brow:
+            q = pk_query(pk_cols(cols), brow) if brow else None
+            if not targets or not q or t in self.shared:
                 continue
-            q = f"{pk}=eq.{urllib.parse.quote(str(brow[pk]))}"
             for c in targets:
-                resp = self.s.rest("PATCH", t, q + "&select=*", self.s.h_user(b), {c: PRIV_COLS[c]},
-                                   "return=representation")
-                got = rows_of(resp)
-                if write_outcome(resp) == "allowed" and got and got[0].get(c) == PRIV_COLS[c]:
+                if brow.get(c) == PRIV_COLS[c]:
+                    continue
+                out, rows, _ = self.write("PATCH", t, q, self.s.h_user(b), {c: PRIV_COLS[c]})
+                if not out.startswith("allowed"):
+                    continue
+                now = rows_of(self.s.rest("GET", t, q + "&select=*", self.s.h_service()))
+                if now and now[0].get(c) == PRIV_COLS[c]:
                     self.r.add("privilege-escalation", "high", t,
                                f"一般ユーザーが自分の {c} を {PRIV_COLS[c]!r} に書き換えられる（権限昇格の可能性）",
                                f"Bのトークンで PATCH ?{q}",
@@ -532,10 +672,11 @@ class Lab:
                     if c in brow:
                         self.s.rest("PATCH", t, q, self.s.h_service(), {c: brow[c]})
 
-    def _remember_new(self, t, pk, rows):
+    def _remember_new(self, t, pks, rows):
         for r in rows:
-            if pk and pk in r:
-                self.created_rows.append((t, pk, r[pk]))
+            q = pk_query(pks, r)
+            if q:
+                self.created_rows.append((t, q))
 
     # -------- 検査4（Storage）
     def check_storage(self, a: User, b: User) -> None:
@@ -602,8 +743,8 @@ class Lab:
         for name, path in self.created_objects:
             self.s.storage("DELETE", f"object/{name}", self.s.h_service(),
                            json.dumps({"prefixes": [path]}).encode(), "application/json")
-        for t, pk, val in reversed(self.created_rows):
-            self.s.rest("DELETE", t, f"{pk}=eq.{urllib.parse.quote(str(val))}", self.s.h_service())
+        for t, q in reversed(self.created_rows):
+            self.s.rest("DELETE", t, q, self.s.h_service())
         for u in self.users:
             if u.id:
                 self.s.http.request("DELETE", f"{self.s.url}/auth/v1/admin/users/{u.id}", self.s.h_service())
