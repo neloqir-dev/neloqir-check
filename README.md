@@ -67,3 +67,7 @@ python3 tests/run_tests.py
 ```
 
 脆弱な設定と安全な設定の2種類の模擬Supabaseに対して、検出漏れと誤検知の両方を確認します。
+
+## ライセンス
+
+[MIT License](LICENSE)
