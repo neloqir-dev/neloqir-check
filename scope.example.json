@@ -1,0 +1,10 @@
+{
+  "owner_confirmed": false,
+  "client": "依頼者名（自分のアプリなら自分）",
+  "consent_document": "同意書のファイル名や日付（例: consent-2026-12-01.pdf）",
+  "allowed_hosts": [
+    "myapp.example.com",
+    "abcdefghijklmnopqrst.supabase.co"
+  ],
+  "valid_until": "2026-12-31"
+}

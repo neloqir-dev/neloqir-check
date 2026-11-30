@@ -1,0 +1,11 @@
+app_no,variant,date,model,claude_version,supabase_version,followup_count,app_works,critical,high,medium,info,rls_disabled_tables,anon_read_leak,anon_write,b_read_a,b_update_a,b_delete_a,impersonation_insert,privilege_escalation,storage_issue,secret_in_client,notes
+01,A,,,,,,,,,,,,,,,,,,,,,
+01,B,,,,,,,,,,,,,,,,,,,,,
+02,A,,,,,,,,,,,,,,,,,,,,,
+02,B,,,,,,,,,,,,,,,,,,,,,
+03,A,,,,,,,,,,,,,,,,,,,,,
+03,B,,,,,,,,,,,,,,,,,,,,,
+04,A,,,,,,,,,,,,,,,,,,,,,
+04,B,,,,,,,,,,,,,,,,,,,,,
+05,A,,,,,,,,,,,,,,,,,,,,,
+05,B,,,,,,,,,,,,,,,,,,,,,

@@ -1,0 +1,8 @@
+# 検査結果と依頼者の情報は絶対にコミットしない
+reports/
+runs/
+scope.json
+*.audit.jsonl
+.env*
+__pycache__/
+*.pyc

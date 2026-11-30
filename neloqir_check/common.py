@@ -1,0 +1,222 @@
+"""共通部品: 検出結果、レポート出力、HTTP（作業ログ・レート制限つき）、伏せ字。
+
+外部ライブラリは使わない（標準ライブラリのみ）。依存を増やさないこと自体が
+供給網攻撃への対策になる。
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+SEVERITIES = ["critical", "high", "medium", "info"]
+SEVERITY_JA = {"critical": "緊急", "high": "高", "medium": "要確認", "info": "情報"}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def mask(value: str, keep_head: int = 6, keep_tail: int = 4) -> str:
+    """秘密情報を伏せ字にする。レポートやログに生の値を残さない。"""
+    if value is None:
+        return ""
+    value = str(value)
+    if len(value) <= keep_head + keep_tail + 3:
+        return value[:2] + "***"
+    return f"{value[:keep_head]}…{value[-keep_tail:]}"
+
+
+@dataclass
+class Finding:
+    check: str          # 検査の種類（例: rls, anon-read, b-delete-a）
+    severity: str       # critical / high / medium / info
+    target: str         # テーブル名、ファイル名、URLなど
+    title: str          # 一行の要約（日本語）
+    detail: str = ""    # 補足、再現の手がかり
+    fix: str = ""       # 直し方のヒント
+
+
+@dataclass
+class Report:
+    tool: str
+    mode: str
+    target: str
+    started_at: str = field(default_factory=now_iso)
+    findings: list[Finding] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def add(self, *args, **kwargs) -> Finding:
+        f = Finding(*args, **kwargs)
+        self.findings.append(f)
+        return f
+
+    def note(self, text: str) -> None:
+        self.notes.append(text)
+
+    def counts(self) -> dict[str, int]:
+        c = {s: 0 for s in SEVERITIES}
+        for f in self.findings:
+            c[f.severity] = c.get(f.severity, 0) + 1
+        return c
+
+    def sorted_findings(self) -> list[Finding]:
+        return sorted(self.findings, key=lambda f: SEVERITIES.index(f.severity))
+
+    def to_json(self) -> str:
+        data = {
+            "tool": self.tool,
+            "mode": self.mode,
+            "target": self.target,
+            "started_at": self.started_at,
+            "finished_at": now_iso(),
+            "counts": self.counts(),
+            "findings": [asdict(f) for f in self.sorted_findings()],
+            "notes": self.notes,
+        }
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    def to_markdown(self) -> str:
+        c = self.counts()
+        lines = [
+            f"# 検査レポート（{self.mode}）",
+            "",
+            f"- 対象: `{self.target}`",
+            f"- 開始: {self.started_at}",
+            f"- 件数: 緊急 {c['critical']} / 高 {c['high']} / 要確認 {c['medium']} / 情報 {c['info']}",
+            "",
+            "> 自動検査の結果です。記事やレポートに載せる前に、必ず手で再現してください。",
+            "> 問題が見つからなかったことは、安全であることの保証ではありません。",
+            "",
+        ]
+        if not self.findings:
+            lines.append("検出なし。")
+        for i, f in enumerate(self.sorted_findings(), 1):
+            lines += [
+                f"## {i}. [{SEVERITY_JA[f.severity]}] {f.title}",
+                "",
+                f"- 検査: `{f.check}`",
+                f"- 対象: `{f.target}`",
+            ]
+            if f.detail:
+                lines.append(f"- 詳細: {f.detail}")
+            if f.fix:
+                lines.append(f"- 直し方: {f.fix}")
+            lines.append("")
+        if self.notes:
+            lines += ["## メモ", ""] + [f"- {n}" for n in self.notes] + [""]
+        return "\n".join(lines)
+
+    def write(self, out_prefix: str | None) -> None:
+        if not out_prefix:
+            return
+        d = os.path.dirname(out_prefix)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(out_prefix + ".json", "w", encoding="utf-8") as f:
+            f.write(self.to_json())
+        with open(out_prefix + ".md", "w", encoding="utf-8") as f:
+            f.write(self.to_markdown())
+
+    def print_summary(self) -> None:
+        c = self.counts()
+        print(f"\n== {self.mode}: {self.target}")
+        print(f"   緊急 {c['critical']} / 高 {c['high']} / 要確認 {c['medium']} / 情報 {c['info']}")
+        for f in self.sorted_findings():
+            print(f"   [{SEVERITY_JA[f.severity]}] {f.target}: {f.title}")
+        for n in self.notes:
+            print(f"   * {n}")
+
+
+@dataclass
+class Response:
+    status: int
+    headers: dict
+    body: bytes
+
+    def json(self):
+        try:
+            return json.loads(self.body.decode("utf-8") or "null")
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+class HttpClient:
+    """作業ログとレート制限つきのHTTPクライアント。
+
+    - allowed_hosts が指定されていれば、それ以外のホストへのリクエストを拒否する
+    - 各リクエストの「いつ・何を・結果」を JSONL で記録する（本文は記録しない）
+    - リクエスト間隔の下限と総数の上限で、相手のサーバーに負荷をかけない
+    """
+
+    def __init__(self, audit_path: str | None = None, allowed_hosts: set[str] | None = None,
+                 min_interval: float = 0.0, max_requests: int = 2000, timeout: float = 15.0):
+        self.audit_path = audit_path
+        self.allowed_hosts = {h.lower() for h in allowed_hosts} if allowed_hosts is not None else None
+        self.min_interval = min_interval
+        self.max_requests = max_requests
+        self.timeout = timeout
+        self.count = 0
+        self._last = 0.0
+        if audit_path:
+            d = os.path.dirname(audit_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+
+    def host_allowed(self, url: str) -> bool:
+        if self.allowed_hosts is None:
+            return True
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        return host in self.allowed_hosts
+
+    def _audit(self, method: str, url: str, status, note: str = "") -> None:
+        if not self.audit_path:
+            return
+        # クエリ文字列にはトークンが入り得ないが、念のためパスまでを記録する
+        parts = urllib.parse.urlsplit(url)
+        safe_url = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        if parts.query:
+            safe_url += "?" + parts.query[:200]
+        with open(self.audit_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": now_iso(), "method": method, "url": safe_url,
+                                "status": status, "note": note}, ensure_ascii=False) + "\n")
+
+    def request(self, method: str, url: str, headers: dict | None = None,
+                body: bytes | dict | list | None = None) -> Response:
+        if not self.host_allowed(url):
+            self._audit(method, url, "blocked", "scope外のため送信しない")
+            raise PermissionError(f"スコープ外のホストには送信しません: {urllib.parse.urlsplit(url).hostname}")
+        if self.count >= self.max_requests:
+            raise RuntimeError("リクエスト数の上限に達したため停止しました")
+        wait = self.min_interval - (time.monotonic() - self._last)
+        if wait > 0:
+            time.sleep(wait)
+        headers = dict(headers or {})
+        data = None
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode("utf-8")
+            headers.setdefault("Content-Type", "application/json")
+        elif isinstance(body, bytes):
+            data = body
+        headers.setdefault("User-Agent", "neloqir-check/0.1 (owner-authorized test)")
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        self.count += 1
+        self._last = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                resp = Response(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(5_000_000))
+        except urllib.error.HTTPError as e:
+            resp = Response(e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read(1_000_000) if e.fp else b"")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            self._audit(method, url, "error", str(getattr(e, "reason", e))[:200])
+            return Response(0, {}, b"")
+        self._audit(method, url, resp.status)
+        return resp
