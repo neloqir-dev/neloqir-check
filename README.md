@@ -36,6 +36,14 @@ python3 -m neloqir_check url https://myapp.example.com --scope scope.json --repo
 
 レポートは `.md`（読む用）、`.json`（集計用）、`.audit.jsonl`（いつ何を送ったかの作業ログ。本文やキーは含まない）の3つが出ます。終了コードは「緊急あり=2、高あり=1、なし=0」なので、CIでも使えます。
 
+## 10本のアプリで試した記録
+
+Claude Code に5種類のアプリを、指示文A（普通の依頼）とB（「セキュリティにも気をつけて。」を足したもの）で作らせ、このツールで検査しました。
+
+- [記事：「セキュリティにも気をつけて」の一言で、AIが作るアプリは変わるのか](docs/article.md)
+- [10本の記録（CSV）](results/record.csv)
+- [使った指示文と進め方](prompts/README.md)
+
 ## 安全のための作り
 
 - `lab` はローカル（127.0.0.1 / localhost）以外を拒否する
