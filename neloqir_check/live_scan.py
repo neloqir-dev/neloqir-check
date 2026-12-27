@@ -109,16 +109,37 @@ def scan_url(args) -> Report:
     return report
 
 
+# PostgREST は count=exact のとき、全件を返せば 200、一部だけ返せば 206 で答える
+READ_OK = (200, 206)
+# 列ごとの確認で使い切らないように、残しておくリクエスト数
+RESERVED_REQUESTS = 10
+
+
+def count_readable(http: HttpClient, base: str, headers: dict, table: str, select: str) -> tuple[int, int | None]:
+    """1行だけ求めて、(HTTPの番号, 読める件数) を返す。読めなければ件数は None。"""
+    r = http.request("GET", f"{base}/rest/v1/{urllib.parse.quote(table)}?select={urllib.parse.quote(select, safe='*')}&limit=1",
+                     {**headers, "Prefer": "count=exact"})
+    if r.status not in READ_OK:
+        return r.status, None
+    total = r.headers.get("content-range", "").rpartition("/")[2]
+    if total.isdigit():
+        return r.status, int(total)
+    rows = r.json()
+    return r.status, len(rows) if isinstance(rows, list) else 0
+
+
 def probe_supabase(http: HttpClient, base: str, anon: str, tables_arg: str | None,
                    public_read: set[str], report: Report) -> None:
     h = {"apikey": anon}
     if anon.startswith("eyJ"):
         h["Authorization"] = f"Bearer {anon}"
     tables: list[str] = []
+    columns: dict[str, list[str]] = {}
     spec_resp = http.request("GET", base + "/rest/v1/", {**h, "Accept": "application/openapi+json"})
     spec = spec_resp.json()
     if spec_resp.status == 200 and isinstance(spec, dict) and spec.get("definitions"):
         tables = list(spec["definitions"])
+        columns = {t: list(d.get("properties") or {}) for t, d in spec["definitions"].items()}
         rpcs = [p[len("/rpc/"):] for p in (spec.get("paths") or {}) if p.startswith("/rpc/")]
         report.add("schema-exposed", "info", base, f"未ログインでテーブル一覧（{len(tables)}件）を取得できる",
                    "構造が分かるだけで、データの漏れではない")
@@ -130,23 +151,31 @@ def probe_supabase(http: HttpClient, base: str, anon: str, tables_arg: str | Non
     if not tables:
         report.note(f"{base}: テーブル一覧を取得できない。--tables で名前を指定すると検査できる")
         return
-    for t in tables[:60]:
-        r = http.request("GET", f"{base}/rest/v1/{urllib.parse.quote(t)}?select=*&limit=1",
-                         {**h, "Prefer": "count=exact"})
-        if r.status != 200:
-            continue
-        total = None
-        cr = r.headers.get("content-range", "")
-        if "/" in cr and cr.split("/")[-1].isdigit():
-            total = int(cr.split("/")[-1])
-        rows = r.json() if isinstance(r.json(), list) else []
-        n = total if total is not None else len(rows)
-        if n and n > 0:
+    targets = tables[:60]
+    unchecked: list[str] = []
+    for i, t in enumerate(targets):
+        status, n = count_readable(http, base, h, t, "*")
+        readable: list[str] = []
+        if n is None:
+            # 全列が拒否されても、一部の列だけ読めることがある（列単位の権限）。列を1つずつ試す
+            cols = columns.get(t) or []
+            left = http.max_requests - http.count - (len(targets) - i - 1) - RESERVED_REQUESTS
+            if status not in (401, 403) or not cols or len(cols) > left:
+                unchecked.append(f"{t}（HTTP {status}）")
+                continue
+            for c in cols:
+                _, cn = count_readable(http, base, h, t, c)
+                if cn is not None:
+                    readable.append(c)
+                    n = max(n or 0, cn)
+        if n:
             pub = t.lower() in public_read
             report.add("anon-read", "info" if pub else "high", t,
                        f"未ログインで {n} 件読める" + ("（公開テーブルとして指定済み）" if pub else ""),
-                       "件数のみ確認し、中身は保存していません",
+                       "件数のみ確認し、中身は保存していません" + (f"（読める列: {', '.join(readable)}）" if readable else ""),
                        "" if pub else "RLS を有効にし、SELECT ポリシーを本人に絞る")
+    if unchecked:
+        report.note(f"{base}: 全列の読み取りが通らず、一部の列だけ読めるかは確認していない: {', '.join(unchecked)}")
     r = http.request("GET", base + "/storage/v1/bucket", h)
     if r.status == 200 and isinstance(r.json(), list) and r.json():
         report.add("storage-list", "medium", base, f"未ログインでバケット一覧（{len(r.json())}件）を取得できる", "",

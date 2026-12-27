@@ -237,6 +237,41 @@ def test_url():
         check(True, "HttpClientがスコープ外を拒否")
 
 
+def test_url_supabase():
+    print("[url] Supabase の表を未ログインで読めるか")
+    from neloqir_check import live_scan
+
+    def probe(rows, tables="todos,profiles", max_requests=100, **state_kw):
+        srv, state = mock.start("vulnerable")
+        state.tables["profiles"] = [{"id": f"p{i}", "role": "user", "display_name": "x"} for i in range(rows)]
+        for k, v in state_kw.items():
+            setattr(state, k, v)
+        r = Report("t", "url", "")
+        http = HttpClient(allowed_hosts={"127.0.0.1"}, max_requests=max_requests)
+        live_scan.probe_supabase(http, f"http://127.0.0.1:{srv.server_port}", mock.ANON, tables, set(), r)
+        srv.shutdown()
+        return r, [f for f in r.findings if f.check == "anon-read" and f.target == "profiles"]
+
+    limited = {"profiles": {"id", "display_name"}}
+    _, hit = probe(1)
+    check(len(hit) == 1 and hit[0].severity == "high" and "1 件" in hit[0].title, "1件読める表を検出（200）")
+    _, hit = probe(3)
+    check(len(hit) == 1 and hit[0].severity == "high" and "3 件" in hit[0].title, "2件以上読める表を検出（206）")
+    r, hit = probe(0)
+    check(not hit and not any(f.check == "anon-read" for f in r.findings), "0件の表は検出しない")
+    _, hit = probe(3, tables=None, hide_spec=False, anon_cols=limited)
+    check(len(hit) == 1 and "3 件" in hit[0].title and "読める列: id, display_name）" in hit[0].detail,
+          "一部の列だけ読める表を、列名つきで検出")
+    r, hit = probe(3, tables=None, hide_spec=False, anon_cols={"profiles": set()})
+    check(not hit and not any("確認していない" in n for n in r.notes), "どの列も読めない表は検出しない")
+    r, hit = probe(3, anon_cols=limited)
+    check(not hit and any("確認していない" in n and "profiles" in n for n in r.notes),
+          "列名が分からず確認できない表は、メモに出す")
+    r, hit = probe(3, tables=None, max_requests=14, hide_spec=False, anon_cols=limited)
+    check(not hit and any("確認していない" in n and "profiles" in n for n in r.notes),
+          "回数の残りが足りないときは列ごとに試さず、メモに出す")
+
+
 def test_redirect():
     print("[http] リダイレクト先もスコープで確認する")
     from http.server import BaseHTTPRequestHandler
@@ -301,6 +336,7 @@ if __name__ == "__main__":
     test_db_analysis()
     test_lab()
     test_url()
+    test_url_supabase()
     test_redirect()
     print(f"\n{'全テスト成功' if not FAILS else str(len(FAILS)) + ' 件失敗'}")
     sys.exit(1 if FAILS else 0)

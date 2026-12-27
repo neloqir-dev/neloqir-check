@@ -42,6 +42,8 @@ class State:
         self.users = {}       # email -> {id, password}
         self.tables = {"profiles": [], "todos": []}
         self.objects = {}     # (bucket, path) -> owner uid
+        self.hide_spec = True  # 未ログインにはテーブル一覧を見せない
+        self.anon_cols = {}    # table -> 未ログインで読める列（列単位の権限）。なければ全列
         self.lock = threading.Lock()
 
 
@@ -84,7 +86,8 @@ def make_handler(state: State):
             role, uid = self.who()
             with state.lock:
                 if path == "/rest/v1/" and method == "GET":
-                    return self.send(200, SPEC) if role == "service" else self.send(401, {"message": "no"})
+                    return self.send(200, SPEC) if role == "service" or not state.hide_spec \
+                        else self.send(401, {"message": "no"})
                 if path.startswith("/auth/v1/"):
                     return self.auth(method, path, role)
                 if path.startswith("/rest/v1/"):
@@ -121,11 +124,20 @@ def make_handler(state: State):
             prefer = self.headers.get("Prefer", "")
             rep = "return=representation" in prefer
             if method == "GET":
+                want = dict(qs).get("select", "*").split(",")
+                allowed = state.anon_cols.get(table) if role == "anon" else None
+                if allowed is not None and not set(want) <= allowed:
+                    return self.send(401, {"code": "42501", "message": "permission denied"})
                 vis = [r for r in rows if match(r) and self.can(table, r, role, uid)]
                 lim = dict(qs).get("limit")
                 out = vis[: int(lim)] if lim else vis
-                hdr = {"Content-Range": f"0-{max(len(out) - 1, 0)}/{len(vis)}"} if "count=exact" in prefer else {}
-                return self.send(200, out, hdr)
+                if want != ["*"]:
+                    out = [{c: r.get(c) for c in want} for r in out]
+                if "count=exact" not in prefer:
+                    return self.send(200, out)
+                # PostgREST と同じく、件数を求められて一部だけ返すときは 206
+                span = f"0-{len(out) - 1}" if out else "*"
+                return self.send(206 if len(out) < len(vis) else 200, out, {"Content-Range": f"{span}/{len(vis)}"})
             if method == "POST":
                 new = json.loads(self.body())
                 new = dict(new)
