@@ -9,13 +9,37 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import traceback
 
 from .common import Report
 from .static_scan import scan_code
 
 
+EXIT_NOT_DONE = 3  # 中止・エラー・検査できなかった（問題の有無は分からない）
+
+
+class Parser(argparse.ArgumentParser):
+    """引数の間違いも、「緊急あり=2」と区別できる番号で終わる。"""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_NOT_DONE, f"{self.prog}: {message}\n")
+
+
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="neloqir_check", description="Supabase / Firebase アプリの設定ミス検査")
+    try:
+        return run(argv)
+    except SystemExit as e:
+        if not isinstance(e.code, str):
+            raise
+        print(e.code, file=sys.stderr)
+    except Exception:
+        traceback.print_exc()
+    return EXIT_NOT_DONE
+
+
+def run(argv=None) -> int:
+    p = Parser(prog="neloqir_check", description="Supabase / Firebase アプリの設定ミス検査")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     lab = sub.add_parser("lab", help="ローカルのSupabaseで検査1〜4を実行（テストユーザーを作って書き込む）")
@@ -62,7 +86,9 @@ def main(argv=None) -> int:
     if args.report:
         print(f"\nレポート: {args.report}.md / {args.report}.json")
     c = report.counts()
-    return 2 if c["critical"] else (1 if c["high"] else 0)
+    if c["critical"] or c["high"]:
+        return 2 if c["critical"] else 1
+    return EXIT_NOT_DONE if any(f.check == "not-inspected" for f in report.findings) else 0
 
 
 if __name__ == "__main__":

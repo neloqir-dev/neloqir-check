@@ -32,6 +32,30 @@ def mask(value: str, keep_head: int = 6, keep_tail: int = 4) -> str:
     return f"{value[:keep_head]}…{value[-keep_tail:]}"
 
 
+# 作業ログに値を残してよいクエリ（検査のために自分で付けるもの）。ほかの値は伏せる
+SAFE_QUERY_KEYS = {"select", "limit", "order", "shallow", "grant_type"}
+
+
+def safe_url(url: str) -> str:
+    """URLに入ったキー・トークン・パスワードを、レポートやログに残さない形にする。"""
+    parts = urllib.parse.urlsplit(url)
+    out = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+    if parts.query:
+        pairs = []
+        for item in parts.query.split("&"):
+            k, eq, v = item.partition("=")
+            if not eq:
+                pairs.append("***")
+            else:
+                pairs.append(item if k in SAFE_QUERY_KEYS or v.startswith("eq.") else f"{k}=***")
+        out += "?" + "&".join(pairs)[:200]
+    return out
+
+
+class RequestLimit(RuntimeError):
+    """送ってよい回数の上限に達した。"""
+
+
 @dataclass
 class Finding:
     check: str          # 検査の種類（例: rls, anon-read, b-delete-a）
@@ -58,6 +82,10 @@ class Report:
 
     def note(self, text: str) -> None:
         self.notes.append(text)
+
+    def not_inspected(self, target: str, title: str, detail: str = "", fix: str = "") -> None:
+        """検査できなかったことを「問題なし」に見せないための項目。"""
+        self.add("not-inspected", "medium", target, title, detail, fix)
 
     def counts(self) -> dict[str, int]:
         c = {s: 0 for s in SEVERITIES}
@@ -159,6 +187,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 MAX_REDIRECTS = 5
+MAX_BODY = 5_000_000
 # 別のホストへ転送されるときに持ち越さないヘッダー（キーやトークンを渡さない）
 CREDENTIAL_HEADERS = ("authorization", "apikey", "cookie")
 
@@ -196,13 +225,8 @@ class HttpClient:
     def _audit(self, method: str, url: str, status, note: str = "") -> None:
         if not self.audit_path:
             return
-        # クエリ文字列にはトークンが入り得ないが、念のためパスまでを記録する
-        parts = urllib.parse.urlsplit(url)
-        safe_url = f"{parts.scheme}://{parts.netloc}{parts.path}"
-        if parts.query:
-            safe_url += "?" + parts.query[:200]
         with open(self.audit_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"time": now_iso(), "method": method, "url": safe_url,
+            f.write(json.dumps({"time": now_iso(), "method": method, "url": safe_url(url),
                                 "status": status, "note": note}, ensure_ascii=False) + "\n")
 
     def request(self, method: str, url: str, headers: dict | None = None,
@@ -243,7 +267,7 @@ class HttpClient:
     def _send(self, method: str, url: str, headers: dict, data: bytes | None) -> Response:
         """1回だけ送る（リダイレクトは追わない）。上限と間隔は転送のたびにも数える。"""
         if self.count >= self.max_requests:
-            raise RuntimeError("リクエスト数の上限に達したため停止しました")
+            raise RequestLimit("リクエスト数の上限に達したため停止しました")
         wait = self.min_interval - (time.monotonic() - self._last)
         if wait > 0:
             time.sleep(wait)
@@ -252,7 +276,7 @@ class HttpClient:
         self._last = time.monotonic()
         try:
             with _OPENER.open(req, timeout=self.timeout) as r:
-                resp = Response(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(5_000_000))
+                resp = Response(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(MAX_BODY))
         except urllib.error.HTTPError as e:
             resp = Response(e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read(1_000_000) if e.fp else b"")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:

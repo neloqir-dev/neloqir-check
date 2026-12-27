@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
-from .common import HttpClient, Report
+from .common import HttpClient, Report, RequestLimit
 from .static_scan import analyze_policy, scan_code
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"}
@@ -740,6 +740,7 @@ class Lab:
         if self.keep:
             self.r.note("--keep 指定のため、テストユーザーとテストデータを残しています")
             return
+        self.s.http.max_requests = float("inf")  # 上限に達して止まったときも、後片付けは最後まで行う
         for name, path in self.created_objects:
             self.s.storage("DELETE", f"object/{name}", self.s.h_service(),
                            json.dumps({"prefixes": [path]}).encode(), "application/json")
@@ -802,6 +803,8 @@ def run_lab(args) -> Report:
                 lab.check_privilege(b)
                 print("[4/4] Storage を確認中…")
                 lab.check_storage(a, b)
+    except RequestLimit:
+        report.not_inspected(url, f"リクエスト数の上限（{http.max_requests}件）に達し、途中で止めた。残りは検査していない")
     finally:
         lab.cleanup()
     print("[4/4] フロントの秘密キーを確認中…")

@@ -17,13 +17,24 @@ PUBLIC_ENV_SECRET_RE = re.compile(
     r"\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|PUBLIC)_[A-Z0-9_]*"
     r"(?:SECRET|SERVICE_ROLE|SERVICE_KEY|PRIVATE|ADMIN_KEY|OPENAI|ANTHROPIC|STRIPE_SECRET)[A-Z0-9_]*\b")
 
+# sk- の前が英数字かハイフンなら、task-... や desk-... のような言葉の途中（\\n などの後ろは除く）
+OPENAI_RE = re.compile(r"(?:(?<![A-Za-z0-9-])|(?<=\\[nrt]))sk-(?!ant-)(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}")
+
+
+def looks_random(value: str) -> bool:
+    """小文字の言葉をハイフンでつないだだけの名前（CSSのクラスなど）は、鍵と見なさない。"""
+    if re.search(r"[A-Z]", value):
+        return True
+    return any(re.search(r"[0-9]", run) for run in re.findall(r"[a-z0-9]{24,}", value))
+
+
 # (名前, 正規表現, 重大度, 直し方)
 PATTERNS = [
     ("Supabase secret key (sb_secret_)", re.compile(r"sb_secret_[A-Za-z0-9_-]{20,}"), "critical",
      "すぐにSupabaseのダッシュボードでキーを無効化して再発行し、サーバー側だけで使う"),
     ("Anthropic API key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), "critical",
      "キーを無効化し、AIの呼び出しはサーバー（Edge Function等）経由にする"),
-    ("OpenAI API key", re.compile(r"sk-(?!ant-)(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}"), "critical",
+    ("OpenAI API key", OPENAI_RE, "critical",
      "キーを無効化し、AIの呼び出しはサーバー（Edge Function等）経由にする"),
     ("Stripe live secret key", re.compile(r"(?:sk|rk)_live_[0-9A-Za-z]{20,}"), "critical",
      "Stripeでキーをロールし、サーバー側だけで使う"),
@@ -89,6 +100,8 @@ def find_secrets(text: str) -> list[SecretHit]:
                 continue
             low = val.lower()
             if any(h in low for h in PLACEHOLDER_HINTS):
+                continue
+            if rx is OPENAI_RE and not looks_random(val):
                 continue
             seen.add(val)
             hits.append(SecretHit(name, sev, val, fix))

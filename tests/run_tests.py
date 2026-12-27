@@ -272,6 +272,164 @@ def test_url_supabase():
           "回数の残りが足りないときは列ごとに試さず、メモに出す")
 
 
+FAKE_KEY = "sk-proj-" + "A1b2C3d4" * 6
+
+
+def scan_files(files):
+    with tempfile.TemporaryDirectory() as d:
+        for path, text in files.items():
+            write(f"{d}/{path}", text)
+        r = Report("t", "code", d)
+        scan_code(d, r)
+    return r
+
+
+def test_classify():
+    print("[static] 条件のゆるさの見分け")
+    from neloqir_check.static_scan import classify_expr
+    cases = {
+        "any_logged_in": ["auth.uid() is not null", "(auth.uid() IS NOT NULL)", "(select auth.uid()) is not null",
+                          "(( SELECT auth.uid() AS uid) IS NOT NULL)", "not (auth.uid() is null)",
+                          "auth.role() = 'authenticated'", "auth.uid() = user_id or auth.uid() is not null"],
+        "true": ["true", "((true))", "auth.uid() = user_id or true", "(auth.uid() = user_id) OR (1 = 1)"],
+        "owner": ["auth.uid() = user_id", "(( SELECT auth.uid() AS uid) = user_id)", "true and auth.uid() = user_id",
+                  "auth.uid() is not null and auth.uid() = user_id", "user_id = auth.uid() or public.is_admin()",
+                  "exists (select 1 from m where m.uid = auth.uid() or true)", "auth.role() = 'service_role'"],
+        "other": ["published", "auth.uid() is not null and published", "name = 'a or true'", "(a) or (b)"],
+    }
+    for want, exprs in cases.items():
+        bad = [e for e in exprs if classify_expr(e) != want]
+        check(not bad, f"{want} の {len(exprs)} 通りを見分ける" + (f": {bad}" if bad else ""))
+
+
+def test_sql_order():
+    print("[static] あとで消した表・ポリシー")
+    m = "supabase/migrations/"
+    table = "create table public.todos (id int);\n"
+    opened = table + 'alter table todos enable row level security;\ncreate policy "p" on todos for all using (true);\n'
+    found = lambda files: {(f.check, f.severity) for f in scan_files(files).findings if f.check in ("rls-sql", "policy", "view")}
+
+    r = scan_files({m + "1.sql": table + "create view v as select 1;", m + "2.sql": "drop view v; drop table if exists public.todos cascade;"})
+    check(not r.findings and any("todos" in n and "消された" in n for n in r.notes), "消した表とビューは数えず、メモに出す")
+    check(not found({m + "1.sql": opened, m + "2.sql": 'drop policy if exists "p" on public.todos;'}), "消したポリシーは数えない")
+    check(("policy", "high") in found({m + "1.sql": 'drop policy if exists "p" on todos;\n' + opened}), "消したあとに作り直したポリシーは残す")
+    check(("rls-sql", "critical") in found({m + "1.sql": opened, m + "2.sql": "drop table todos;" + table}),
+          "作り直してRLSを付けていない表は緊急で残す")
+    for name, files in {
+        "取り消し用のファイル": {m + "1.sql": table, m + "1_down.sql": "drop table todos;"},
+        "別フォルダの掃除用SQL": {m + "1.sql": table, "tools/clean.sql": "drop table todos;"},
+        "関数の中": {m + "1.sql": table, m + "2.sql": "create function f() returns void language sql as $$ drop table todos; $$;"},
+    }.items():
+        check(("rls-sql", "critical") in found(files), f"{name}の drop では、問題を隠さない")
+    admin = 'alter table todos enable row level security;create policy "p" on todos for all to {} using (true) with check (true);'
+    check(not found({m + "1.sql": table + admin.format("service_role")}), "service_role だけのポリシーは数えない")
+    check(("policy", "high") in found({m + "1.sql": table + admin.format("service_role, authenticated")}),
+          "service_role 以外も含むポリシーは高で残す")
+
+
+def test_files():
+    print("[static] 飛ばさないファイル・見分け")
+    secrets = lambda files: {f.target for f in scan_files(files).findings if f.check == "secret"}
+    page = f"'use client'\nconst k = '{FAKE_KEY}'\n"
+    check(len(secrets({"app/reports/page.tsx": page, "app/coverage/page.tsx": page})) == 2, "reports・coverage という名前の画面も見る")
+    check(not secrets({"coverage/lcov.info": "", "coverage/a.js": page}), "網羅率の出力は飛ばす")
+    head = "-----BEGIN " + "PRIVATE KEY-----\n"
+    pem = head + "MIIEvQ" * 12
+    got = secrets({".env.example": f"K={FAKE_KEY}", "README.md": FAKE_KEY, "run.sh": f"K={FAKE_KEY}", "Dockerfile": f"ENV K={FAKE_KEY}",
+                   "server.pem": pem})
+    check(got == {".env.example", "README.md", "run.sh", "Dockerfile", "server.pem"}, "見本の.env・説明文・.sh・Dockerfile・.pem の鍵を検出")
+    check(not secrets({".gitignore": "*.pem\n", "server.pem": pem, "README.md": head + "...\n",
+                       ".env.example": "OPENAI_API_KEY=sk-your-key-here"}), "Gitに入らない鍵ファイルと、説明だけの文は数えない")
+    r = scan_files({"dist/app.js": "/*" + "x" * 3_000_001 + "*/"})
+    check(any("大きすぎて" in n and "dist/app.js" in n for n in r.notes), "大きすぎて見ていないファイルをメモに出す")
+
+    names = ["task" + "-management-dashboard-overview-panel", "sk" + "-loading-spinner-container-large-variant-2x",
+             "task" + "-9f86d081884c7d659a2feaa0c55ad015"]
+    check(not secrets({"src/a.tsx": "'use client'\n" + "\n".join(f"const c = '{n}'" for n in names)}), "長い名前やIDを鍵とまちがえない")
+    keys = ["sk-" + "Ab3dE6gH" * 6, "sk-" + "9f86d081884c7d65" * 2, "sk-svcacct-" + "aB3_x-9Q" * 8]
+    check(all(secrets({"a.ts": f"const k = '{k}'"}) for k in keys) and secrets({"a.json": '"x\\n' + keys[0] + '"'}),
+          "いろいろな形の sk- の鍵は検出したまま")
+
+    env = lambda ignore, *names: [f.target for f in scan_files({".gitignore": ignore, **{n: "A=1" for n in names}}).findings
+                                  if f.check == "env-file"]
+    check(env(".env\n", ".env", ".env.local") == [".env.local"], ".env だけの指定では .env.local は守られない")
+    check(not env(".env*.local\n", ".env.local") and not env("**/.env.*\n", "web/.env.local"), "守られている .env.local に警告を出さない")
+    check(env(".env*\n!.env.production\n", ".env.production") == [".env.production"], "! で戻した .env を検出")
+
+
+def test_not_inspected():
+    print("[url] 見ていない事を結果に出す・終わりの番号")
+    from http.server import BaseHTTPRequestHandler
+    from contextlib import redirect_stderr, redirect_stdout
+    import io
+    from neloqir_check.__main__ import main
+    from neloqir_check.common import safe_url
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            body = b""
+            if path == "/away":
+                self.send_response(302)
+                self.send_header("Location", "http://localhost:9/top?token=SECRETVALUE")
+            elif path in ("/", "/ok"):
+                self.send_response(200)
+                n = 41 if path == "/" else 1
+                body = "".join(f'<script src="/a{i}.js"></script>' for i in range(n)).encode() + \
+                    b'<script src="https://cdn.example.com/x.js"></script>'
+            else:
+                self.send_response(200 if path.startswith("/a") else 404)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as d:
+        write(f"{d}/s.json", json.dumps({"owner_confirmed": True, "allowed_hosts": ["127.0.0.1"]}))
+
+        def run(path, *extra):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = main(["url", f"http://127.0.0.1:{srv.server_port}{path}", "--scope", f"{d}/s.json",
+                             "--report", f"{d}/out", "--interval", "0", *extra])
+            with open(f"{d}/out.json", encoding="utf-8") as f:
+                return code, json.load(f)
+        code, rep = run("/away")
+        check(code == 3 and any(f["check"] == "not-inspected" and "転送" in f["title"] for f in rep["findings"]),
+              "スコープ外への転送で中身を見ていない事を出し、番号は3")
+        code, rep = run("/missing")
+        check(code == 3 and any("404" in f["title"] for f in rep["findings"]), "開けないページも、検査できていないと出す")
+        code, rep = run("/", "--max-requests", "3")
+        check(code == 3 and any("上限" in f["title"] for f in rep["findings"]), "上限で止まっても報告を残し、番号は3")
+        code, rep = run("/")
+        check(any("残りの 2 個" in n for n in rep["notes"]), "見ていないJSの数をメモに出す（多すぎる分）")
+        code, rep = run("/ok?apikey=SECRETVALUE")
+        check(code == 0 and any("スコープ外のホストにある JS 1 個" in n for n in rep["notes"]), "見ていないJSの数をメモに出す（スコープ外）")
+        logs = "".join(open(f"{d}/out{e}", encoding="utf-8").read() for e in (".json", ".md", ".audit.jsonl"))
+        check("SECRETVALUE" not in logs and "apikey=***" in logs, "URLの中の鍵を、報告にも作業ログにも残さない")
+        check(safe_url("https://u:pw@h.example/a?id=eq.5&token=x&limit=1") == "https://h.example/a?id=eq.5&token=***&limit=1",
+              "検査に使う値は残し、鍵とパスワードだけ伏せる")
+        write(f"{d}/s.json", json.dumps({"owner_confirmed": False, "allowed_hosts": ["127.0.0.1"]}))
+        code, _ = run("/ok")
+        check(code == 3, "同意がなく中止したときの番号は3（高あり=1 と区別）")
+    srv.shutdown()
+
+    print("[lab] 上限に達したとき")
+    orig = labmod.HttpClient
+    labmod.HttpClient = lambda **kw: orig(**{**kw, "max_requests": 12})
+    srv, state = mock.start("vulnerable")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            r = labmod.run_lab(lab_args(srv.server_port, d))
+        except RuntimeError:
+            r = Report("t", "lab", d)
+    labmod.HttpClient = orig
+    srv.shutdown()
+    check(any(f.check == "not-inspected" for f in r.findings), "途中で止めた事を報告に残す")
+    check(not state.users and not any("neloqir" in str(t.get("title")) for t in state.tables["todos"]), "止まっても後片付けは最後まで行う")
+
+
 def test_redirect():
     print("[http] リダイレクト先もスコープで確認する")
     from http.server import BaseHTTPRequestHandler
@@ -333,10 +491,14 @@ def test_redirect():
 
 if __name__ == "__main__":
     test_static()
+    test_classify()
+    test_sql_order()
+    test_files()
     test_db_analysis()
     test_lab()
     test_url()
     test_url_supabase()
+    test_not_inspected()
     test_redirect()
     print(f"\n{'全テスト成功' if not FAILS else str(len(FAILS)) + ' 件失敗'}")
     sys.exit(1 if FAILS else 0)
